@@ -47,6 +47,18 @@ Client IPs are extracted from a valid `X-Real-IP`, then the first valid entry in
 
 Responses from `GET /search` include `X-Cache-Status` (`HIT`, `MISS`, `STALE`, or `BYPASS`); `HIT` and `STALE` responses also include `X-Cache-Age`.
 
+## Watching live cache activity
+
+```bash
+# Follow local container logs.
+bin/searxng-gate-watch
+
+# Follow logs over SSH and print the gate URL's current cache stats first.
+bin/searxng-gate-watch "$SSH_HOST" "$GATE_URL"
+```
+
+The optional second argument is the gate base URL; omit it to skip the initial `/cache/stats` request. The script also accepts `SEARXNG_GATE_HOST`, `SEARXNG_GATE_URL`, `SEARXNG_GATE_CONTAINER`, and `TAIL` environment variables. Cache activity is emitted as structured `HIT`, `MISS`, `STALE`, `EVICT`, and `BYPASS` log events, with ANSI highlighting on a color-capable terminal.
+
 ## Docker Compose
 
 ### Prebuilt image (`ghcr.io`, Watchtower-compatible)

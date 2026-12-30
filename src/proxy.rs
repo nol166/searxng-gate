@@ -90,6 +90,13 @@ pub async fn search(State(state): State<AppState>, request: axum::extract::Reque
 
     if let Some(entry) = cached.as_ref() {
         if now < entry.expires_at {
+            tracing::info!(
+                event = "HIT",
+                query = %normalized.raw_query,
+                age_secs = now.saturating_sub(entry.created_at).max(0),
+                hits = entry.hit_count,
+                "cache hit"
+            );
             return cached_response(entry, now, "HIT");
         }
     }
@@ -98,25 +105,31 @@ pub async fn search(State(state): State<AppState>, request: axum::extract::Reque
         Decision::Allow => {}
         Decision::Delay(delay) => tokio::time::sleep(delay).await,
         Decision::Reject => {
-            return text_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too Many Requests",
-                Some("BYPASS"),
-                None,
+            let status = StatusCode::TOO_MANY_REQUESTS;
+            let reason = "rate limited";
+            tracing::info!(
+                event = "BYPASS",
+                query = %normalized.raw_query,
+                status = status.as_u16(),
+                reason = reason,
+                "cache bypass"
             );
+            return text_response(status, "Too Many Requests", Some("BYPASS"), None);
         }
     }
 
     let url = upstream_url(&state.config.upstream_url, "/search", Some(&original_query));
     let headers = search_headers(&parts.headers, client_ip);
+    let started = std::time::Instant::now();
     let upstream = fetch_upstream(&state, Method::GET, url, headers, Vec::new()).await;
-    handle_search_upstream(state, normalized, cached, upstream).await
+    handle_search_upstream(state, normalized, cached, started, upstream).await
 }
 
 async fn handle_search_upstream(
     state: AppState,
     normalized: NormalizedQuery,
     cached: Option<CacheEntry>,
+    started: std::time::Instant,
     upstream: Result<UpstreamResponse, UpstreamError>,
 ) -> Response {
     match upstream {
@@ -141,6 +154,16 @@ async fn handle_search_upstream(
             };
             if let Err(error) = state.cache.put(&entry, state.config.cache_max_entries) {
                 tracing::warn!(%error, "could not store cache entry");
+            } else {
+                tracing::info!(
+                    event = "MISS",
+                    query = %entry.raw_query,
+                    format = %entry.format,
+                    ttl_secs = ttl,
+                    bytes = entry.body.len(),
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    "cache miss"
+                );
             }
             let mut result = bytes_response(
                 StatusCode::OK,
@@ -151,33 +174,42 @@ async fn handle_search_upstream(
             result
         }
         Ok(response) => {
-            if is_stale_status(response.status) {
-                if let Some(response) = stale_response(&state, cached, "STALE") {
+            let status = response.status;
+            let reason = status.as_str();
+            if is_stale_status(status) {
+                if let Some(response) = stale_response(&state, cached, "STALE", reason) {
                     return response;
                 }
             }
-            let mut result = bytes_response(
-                response.status,
-                response.content_type.as_deref(),
-                response.body,
+            tracing::info!(
+                event = "BYPASS",
+                query = %normalized.raw_query,
+                status = status.as_u16(),
+                reason = reason,
+                "cache bypass"
             );
+            let mut result =
+                bytes_response(status, response.content_type.as_deref(), response.body);
             add_cache_headers(&mut result, "BYPASS", None);
             result
         }
         Err(error) => {
-            if let Some(response) = stale_response(&state, cached, "STALE") {
+            let (status, reason) = match error {
+                UpstreamError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "upstream timeout"),
+                UpstreamError::Connect => (StatusCode::BAD_GATEWAY, "upstream connect error"),
+                UpstreamError::Other => (StatusCode::BAD_GATEWAY, "upstream request error"),
+            };
+            if let Some(response) = stale_response(&state, cached, "STALE", reason) {
                 return response;
             }
-            let status = match error {
-                UpstreamError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-                UpstreamError::Connect | UpstreamError::Other => StatusCode::BAD_GATEWAY,
-            };
-            let message = match error {
-                UpstreamError::Timeout => "upstream timeout",
-                UpstreamError::Connect => "upstream connect error",
-                UpstreamError::Other => "upstream request error",
-            };
-            text_response(status, message, Some("BYPASS"), None)
+            tracing::info!(
+                event = "BYPASS",
+                query = %normalized.raw_query,
+                status = status.as_u16(),
+                reason = reason,
+                "cache bypass"
+            );
+            text_response(status, reason, Some("BYPASS"), None)
         }
     }
 }
@@ -186,6 +218,7 @@ fn stale_response(
     state: &AppState,
     cached: Option<CacheEntry>,
     cache_status: &str,
+    reason: &str,
 ) -> Option<Response> {
     let entry = cached?;
     let now = (state.clock)();
@@ -197,6 +230,13 @@ fn stale_response(
         return None;
     }
     state.cache.record_stale_serve();
+    tracing::info!(
+        event = "STALE",
+        query = %entry.raw_query,
+        age_secs = now.saturating_sub(entry.created_at).max(0),
+        reason = reason,
+        "cache stale"
+    );
     Some(cached_response(&entry, now, cache_status))
 }
 

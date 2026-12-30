@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: bin/searxng-gate-watch [ssh-host] [gate-url]
+
+Follow searxng-gate container logs locally, or through SSH when ssh-host is given.
+The optional gate-url prints its current /cache/stats before following logs.
+
+Environment:
+  SEARXNG_GATE_HOST         SSH host (overridden by the first positional argument)
+  SEARXNG_GATE_URL          Gate base URL for the initial stats request
+  SEARXNG_GATE_CONTAINER    Container name (default: searxng-gate)
+  TAIL                      Number of existing log lines (default: 30)
+  NO_COLOR                  Disable ANSI colors when set
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+if (( $# > 2 )); then
+    usage >&2
+    exit 2
+fi
+
+HOST="${SEARXNG_GATE_HOST:-}"
+URL="${SEARXNG_GATE_URL:-}"
+CONTAINER="${SEARXNG_GATE_CONTAINER:-searxng-gate}"
+TAIL="${TAIL:-30}"
+
+if (( $# >= 1 )); then
+    HOST="$1"
+fi
+if (( $# >= 2 )); then
+    URL="$2"
+fi
+
+if [[ -n "$URL" ]]; then
+    curl -fsS --max-time 5 "${URL%/}/cache/stats"
+    printf '\n'
+fi
+
+colorize() {
+    local line color reset=$'\033[0m'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        color=
+        case "$line" in
+            *HIT*) color=$'\033[32m' ;;
+            *MISS*) color=$'\033[33m' ;;
+            *STALE*) color=$'\033[35m' ;;
+            *EVICT*|*BYPASS*) color=$'\033[31m' ;;
+        esac
+        if [[ -n "$color" ]]; then
+            printf '%s%s%s\n' "$color" "$line" "$reset"
+        else
+            printf '%s\n' "$line"
+        fi
+    done
+}
+
+tail_logs() {
+    if [[ -n "$HOST" ]]; then
+        ssh "$HOST" docker logs -f --tail "$TAIL" "$CONTAINER" 2>&1
+    else
+        docker logs -f --tail "$TAIL" "$CONTAINER" 2>&1
+    fi
+}
+
+if [[ -t 1 && -z "${NO_COLOR+x}" ]]; then
+    tail_logs | colorize
+else
+    tail_logs
+fi

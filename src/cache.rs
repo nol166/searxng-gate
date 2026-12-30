@@ -199,6 +199,7 @@ impl Cache {
             transaction.query_row("SELECT COUNT(*) FROM cache_entries", [], |row| row.get(0))?;
         let max_entries = i64::try_from(max_entries).unwrap_or(i64::MAX);
         let excess = count - max_entries;
+        let mut evicted_count = 0;
         if excess > 0 {
             let keys = {
                 let mut statement = transaction.prepare(
@@ -210,13 +211,21 @@ impl Cache {
             };
             for key in keys {
                 transaction.execute("DELETE FROM search_fts WHERE cache_key = ?1", params![key])?;
-                transaction.execute(
+                evicted_count += transaction.execute(
                     "DELETE FROM cache_entries WHERE cache_key = ?1",
                     params![key],
                 )?;
             }
         }
         transaction.commit()?;
+        if evicted_count > 0 {
+            tracing::info!(
+                event = "EVICT",
+                evicted = evicted_count,
+                max_entries,
+                "cache evicted"
+            );
+        }
         Ok(())
     }
 
